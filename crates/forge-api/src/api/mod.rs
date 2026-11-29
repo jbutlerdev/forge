@@ -92,8 +92,7 @@ pub struct AppState {
     /// traffic is relentlessly repetitive) skip every model call on a
     /// hit. Keys fold the routable-session fingerprint so a new/deleted
     /// session cannot be shadowed by a stale decision.
-    pub router_cache:
-        std::sync::Arc<tokio::sync::Mutex<crate::laya::DecisionCache>>,
+    pub router_cache: std::sync::Arc<tokio::sync::Mutex<crate::laya::DecisionCache>>,
     /// The Node-harness handle (Herd H2.0). Disabled (no sockets,
     /// every harness-backed call → `HarnessError::Unavailable`) when
     /// `FORGE_HARNESS_SOCKET` is unset or the socket is absent — in
@@ -177,10 +176,7 @@ impl AppState {
             embedding_config,
             laya_config: crate::laya::LayaConfig::default(),
             router_cache: std::sync::Arc::new(tokio::sync::Mutex::new(
-                crate::laya::DecisionCache::new(
-                    std::time::Duration::from_secs(600),
-                    2048,
-                ),
+                crate::laya::DecisionCache::new(std::time::Duration::from_secs(600), 2048),
             )),
             harness,
             harness_messages: crate::harness::harness_messages_enabled(),

@@ -165,10 +165,12 @@ impl Answer {
             return c;
         }
         match (self.kind.as_deref(), &self.probabilities) {
-            (Some("choice"), Some(probs)) => match self.choice.as_deref().and_then(|k| probs.get(k)) {
-                Some(p) => *p,
-                None => probs.values().cloned().fold(0.0f64, f64::max),
-            },
+            (Some("choice"), Some(probs)) => {
+                match self.choice.as_deref().and_then(|k| probs.get(k)) {
+                    Some(p) => *p,
+                    None => probs.values().cloned().fold(0.0f64, f64::max),
+                }
+            }
             (Some("noul"), Some(probs)) => probs.get("yes").copied().unwrap_or(0.0),
             _ => 0.0,
         }
@@ -409,7 +411,13 @@ impl DecisionCache {
                 self.entries.remove(&oldest_key);
             }
         }
-        self.entries.insert(key, CacheEntry { at: Instant::now(), decision });
+        self.entries.insert(
+            key,
+            CacheEntry {
+                at: Instant::now(),
+                decision,
+            },
+        );
     }
 
     pub fn len(&self) -> usize {
@@ -539,7 +547,10 @@ mod tests {
             normalize_for_cache("  Fix   the Relay, BUG! "),
             "fix the relay bug"
         );
-        assert_eq!(normalize_for_cache("Fix the relay bug"), "fix the relay bug");
+        assert_eq!(
+            normalize_for_cache("Fix the relay bug"),
+            "fix the relay bug"
+        );
     }
 
     #[test]

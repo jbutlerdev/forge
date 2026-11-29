@@ -340,11 +340,13 @@ pub async fn route_message(
                 &state,
                 &user,
                 &payload.content,
-                "cache",
-                Some(hit.session_id),
-                Some(hit.profile_id),
-                Some(hit.confidence),
-                &hit.reason,
+                DecisionDraft {
+                    lane: "cache",
+                    session_id: Some(hit.session_id),
+                    profile_id: Some(hit.profile_id),
+                    confidence: Some(hit.confidence),
+                    reason: &hit.reason,
+                },
             )
             .await;
             let pname = profile_name_of(&state.db, hit.profile_id).await;
@@ -375,15 +377,15 @@ pub async fn route_message(
             {
                 // Same tenancy check as the semantic lane (legacy
                 // NULL-owned and foreign sessions are not routable).
-                let s: Option<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
-                    "SELECT id, profile_id, user_id FROM sessions WHERE id = $1",
-                )
-                .bind(matched)
-                .fetch_optional(&state.db)
-                .await
-                .ok()
-                .flatten();
-                if let Some((sid, pid, _owner)) = s.filter(|(_, _, owner)| can_access(&user, *owner))
+                let s: Option<(Uuid, Uuid, Option<Uuid>)> =
+                    sqlx::query_as("SELECT id, profile_id, user_id FROM sessions WHERE id = $1")
+                        .bind(matched)
+                        .fetch_optional(&state.db)
+                        .await
+                        .ok()
+                        .flatten();
+                if let Some((sid, pid, _owner)) =
+                    s.filter(|(_, _, owner)| can_access(&user, *owner))
                 {
                     if let Err((status, msg)) =
                         crate::api::dispatch_message(&state, sid, &payload.content).await
@@ -395,11 +397,13 @@ pub async fn route_message(
                         &state,
                         &user,
                         &payload.content,
-                        "laya_session",
-                        Some(sid),
-                        Some(pid),
-                        Some(prob),
-                        &reason,
+                        DecisionDraft {
+                            lane: "laya_session",
+                            session_id: Some(sid),
+                            profile_id: Some(pid),
+                            confidence: Some(prob),
+                            reason: &reason,
+                        },
                     )
                     .await;
                     state.router_cache.lock().await.insert(
@@ -412,7 +416,9 @@ pub async fn route_message(
                             reason: reason.clone(),
                         },
                     );
-                    tracing::info!("router: laya fast lane -> existing session {sid} (p={prob:.3})");
+                    tracing::info!(
+                        "router: laya fast lane -> existing session {sid} (p={prob:.3})"
+                    );
                     let pname = profile_name_of(&state.db, pid).await;
                     return Json(RouterResponse {
                         session_id: sid,
@@ -457,11 +463,13 @@ pub async fn route_message(
                                 &state,
                                 &user,
                                 &payload.content,
-                                "laya_profile",
-                                Some(sid),
-                                Some(profile.id),
-                                Some(prob),
-                                &reason,
+                                DecisionDraft {
+                                    lane: "laya_profile",
+                                    session_id: Some(sid),
+                                    profile_id: Some(profile.id),
+                                    confidence: Some(prob),
+                                    reason: &reason,
+                                },
                             )
                             .await;
                             state.router_cache.lock().await.insert(
@@ -534,11 +542,13 @@ pub async fn route_message(
                 &state,
                 &user,
                 &payload.content,
-                "semantic",
-                Some(sid),
-                Some(pid),
-                Some(candidate.score as f64),
-                &reason,
+                DecisionDraft {
+                    lane: "semantic",
+                    session_id: Some(sid),
+                    profile_id: Some(pid),
+                    confidence: Some(candidate.score as f64),
+                    reason: &reason,
+                },
             )
             .await;
             return Json(RouterResponse {
@@ -757,11 +767,13 @@ pub async fn route_message(
         &state,
         &user,
         &payload.content,
-        "llm",
-        Some(session_id),
-        Some(profile_id),
-        None,
-        &decision.reason,
+        DecisionDraft {
+            lane: "llm",
+            session_id: Some(session_id),
+            profile_id: Some(profile_id),
+            confidence: None,
+            reason: &decision.reason,
+        },
     )
     .await;
     Json(RouterResponse {
@@ -927,12 +939,7 @@ async fn recall_candidates(
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    Some(
-        candidates
-            .into_iter()
-            .take(k)
-            .collect(),
-    )
+    Some(candidates.into_iter().take(k).collect())
 }
 
 /// The caller-accessible subset of profiles (owner-or-admin). The laya
@@ -960,13 +967,12 @@ async fn profile_name_of(db: &sqlx::PgPool, profile_id: Uuid) -> String {
 /// computed against by more than the cache TTL (a refresh-only change
 /// invalidates conservatively, which is fine).
 async fn session_set_fingerprint(db: &sqlx::PgPool) -> String {
-    let row: Option<(i64, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
-        "SELECT count(*), max(updated_at) FROM session_embeddings",
-    )
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten();
+    let row: Option<(i64, Option<chrono::DateTime<chrono::Utc>>)> =
+        sqlx::query_as("SELECT count(*), max(updated_at) FROM session_embeddings")
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
     match row {
         Some((count, Some(ts))) => format!("{count}:{}", ts.to_rfc3339()),
         Some((count, None)) => format!("{count}:-"),
@@ -977,16 +983,29 @@ async fn session_set_fingerprint(db: &sqlx::PgPool) -> String {
 /// Record a routing decision (migration 036). Best-effort: a failure
 /// to record must never fail the routing itself. Returns the row id
 /// when it lands (the client uses it for `/router/decision/:id/confirm`).
+/// One routing decision to record (keeps `record_decision` under the
+/// argument budget while staying a single INSERT site).
+struct DecisionDraft<'a> {
+    lane: &'a str,
+    session_id: Option<Uuid>,
+    profile_id: Option<Uuid>,
+    confidence: Option<f64>,
+    reason: &'a str,
+}
+
 async fn record_decision(
     state: &AppState,
     user: &AuthenticatedUser,
     content: &str,
-    lane: &str,
-    session_id: Option<Uuid>,
-    profile_id: Option<Uuid>,
-    confidence: Option<f64>,
-    reason: &str,
+    draft: DecisionDraft<'_>,
 ) -> Option<Uuid> {
+    let DecisionDraft {
+        lane,
+        session_id,
+        profile_id,
+        confidence,
+        reason,
+    } = draft;
     let row = sqlx::query_as::<_, (Uuid,)>(
         r#"INSERT INTO routing_decisions (user_id, content, lane, session_id, profile_id, confidence, reason)
            VALUES ($1, $2, $3, $4, $5, $6, $7)

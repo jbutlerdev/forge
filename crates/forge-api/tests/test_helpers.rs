@@ -102,9 +102,7 @@ impl TestApp {
     /// degradation paths). Everything else defaults (API-only,
     /// disabled harness, cutover on).
     #[allow(dead_code)]
-    pub async fn with_laya_config(
-        laya: forge_api::laya::LayaConfig,
-    ) -> (Self, String) {
+    pub async fn with_laya_config(laya: forge_api::laya::LayaConfig) -> (Self, String) {
         Self::build_with(
             None,
             forge_api::harness::HarnessState::disabled(),
@@ -238,6 +236,7 @@ impl TestApp {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)] // test builder: one obvious arg per optional feature
     async fn build_from_pool(
         pool: sqlx::PgPool,
         db_url: String,

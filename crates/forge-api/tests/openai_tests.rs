@@ -855,7 +855,11 @@ async fn seed_router_profiles(app: &test_helpers::TestApp, api_key: &str) {
             .send()
             .await
             .unwrap();
-        assert!(resp.status() < 300, "seed profile {name}: {}", resp.status());
+        assert!(
+            resp.status() < 300,
+            "seed profile {name}: {}",
+            resp.status()
+        );
     }
 }
 
@@ -882,10 +886,17 @@ async fn test_router_laya_committed_pick_dispatches_instead_of_falling_through()
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 503, "committed pick must reach dispatch (harness-off 503), not the LLM lane");
+    assert_eq!(
+        resp.status(),
+        503,
+        "committed pick must reach dispatch (harness-off 503), not the LLM lane"
+    );
     let body: serde_json::Value = resp.json().await.unwrap();
     let err = body["error"].as_str().unwrap_or("").to_lowercase();
-    assert!(err.contains("harness"), "503 must come from the harness dispatch, not earlier: {body}");
+    assert!(
+        err.contains("harness"),
+        "503 must come from the harness dispatch, not earlier: {body}"
+    );
 }
 
 #[tokio::test]
@@ -991,7 +1002,11 @@ async fn test_router_laya_abstain_falls_through() {
         .await
         .unwrap();
     // 502 = fell through to the LLM lane (whose base_url is dead).
-    assert_eq!(resp.status(), 502, "abstention must fall through to the LLM lane");
+    assert_eq!(
+        resp.status(),
+        502,
+        "abstention must fall through to the LLM lane"
+    );
 }
 
 #[tokio::test]
@@ -1018,10 +1033,9 @@ async fn test_router_laya_low_confidence_not_accepted() {
 #[tokio::test]
 async fn test_router_laya_down_degrades_to_llm_lane() {
     // Connection-refused URL: the whole fast lane must be invisible.
-    let (app, _db) = test_helpers::TestApp::with_laya_config(laya_config(
-        "http://127.0.0.1:9".to_string(),
-    ))
-    .await;
+    let (app, _db) =
+        test_helpers::TestApp::with_laya_config(laya_config("http://127.0.0.1:9".to_string()))
+            .await;
     let api_key = register_and_login(&app).await;
     seed_router_profiles(&app, &api_key).await;
 
