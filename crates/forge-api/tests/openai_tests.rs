@@ -793,3 +793,244 @@ async fn test_router_empty_content_returns_400() {
         .unwrap();
     assert_eq!(resp.status(), 400);
 }
+
+// ============================================
+// POST /router/message — laya fast lane
+// (fake /v1/systemone server)
+// ============================================
+
+/// Spawn an in-process fake layad (`POST /v1/systemone`) that answers
+/// every request with `response_json` and closes the connection.
+/// Returns its base URL. Deliberately dumb: the router's laya client
+/// only ever needs 200 + JSON `answers`.
+fn spawn_fake_laya(response_json: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake laya port");
+    let addr = listener.local_addr().expect("fake laya addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 65536];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_json.len(),
+                response_json
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn laya_config(url: String) -> forge_api::laya::LayaConfig {
+    forge_api::laya::LayaConfig {
+        url,
+        api_key: String::new(),
+        timeout_ms: 5000,
+        auto_prob: 0.9,
+    }
+}
+
+/// Seed the two profiles the router needs: the `message-router`
+/// classifier profile plus one target project profile.
+async fn seed_router_profiles(app: &test_helpers::TestApp, api_key: &str) {
+    for (name, desc) in [
+        ("message-router", Some("router classifier profile")),
+        ("lab", Some("Proxmox gitops lab: CTs, PBS, nodes, daemons")),
+    ] {
+        let resp = app
+            .post("/profiles")
+            .header("X-API-Key", api_key)
+            .json(&json!({
+                "name": name,
+                "provider": "proxy",
+                "model": "test-model",
+                "working_dir": format!("/tmp/router-laya-test-{name}"),
+                "base_url": "http://localhost:1/v1",
+                "api_key": "test",
+                "description": desc,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status() < 300, "seed profile {name}: {}", resp.status());
+    }
+}
+
+#[tokio::test]
+async fn test_router_laya_committed_pick_dispatches_instead_of_falling_through() {
+    // Fake layad answers the `project` choice question with p0 — the
+    // only non-router profile ("lab") — confidently. The lane must
+    // ACT: create a session on "lab" and attempt dispatch. With the
+    // test harness disabled that attempt 503s *after* the lane
+    // committed — the discriminator against fall-through is precise:
+    // any non-accepted laya answer instead reaches the LLM lane and
+    // 502s (its base_url is dead), as the sibling tests assert.
+    let laya_url = spawn_fake_laya(
+        r#"{"model":"laya-test","answers":{"project":{"type":"choice","choice":"p0","confidence":0.97}},"usage":{}}"#,
+    );
+    let (app, _db) = test_helpers::TestApp::with_laya_config(laya_config(laya_url)).await;
+    let api_key = register_and_login(&app).await;
+    seed_router_profiles(&app, &api_key).await;
+
+    let resp = app
+        .post("/router/message")
+        .header("X-API-Key", &api_key)
+        .json(&json!({"content": "add a pbs retention note to the storage cfg"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503, "committed pick must reach dispatch (harness-off 503), not the LLM lane");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let err = body["error"].as_str().unwrap_or("").to_lowercase();
+    assert!(err.contains("harness"), "503 must come from the harness dispatch, not earlier: {body}");
+}
+
+#[tokio::test]
+async fn test_router_decision_confirm_tenancy_and_404() {
+    // The confirm door is exercised against rows seeded directly in
+    // SQL (dispatch success needs a harness; the confirm surface
+    // does not).
+    let (app, db_url) = create_test_app().await;
+    let api_key = register_and_login(&app).await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&db_url)
+        .await
+        .unwrap();
+    let owner_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM users ORDER BY created_at LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let did: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO routing_decisions (user_id, content, lane, reason) VALUES ($1, $2, 'laya_session', 'seeded') RETURNING id",
+    )
+    .bind(owner_id)
+    .bind("which session continues this?")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Owner confirms → 200, row flips.
+    let resp = app
+        .post(&format!("/router/decision/{did}/confirm"))
+        .header("X-API-Key", &api_key)
+        .json(&json!({"correct": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let confirmed: Option<bool> =
+        sqlx::query_scalar("SELECT confirmed FROM routing_decisions WHERE id = $1")
+            .bind(did)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(confirmed, Some(true));
+
+    // Unknown id → 404.
+    let resp = app
+        .post(&format!(
+            "/router/decision/{}/confirm",
+            uuid::Uuid::new_v4()
+        ))
+        .header("X-API-Key", &api_key)
+        .json(&json!({"correct": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+
+    // A foreign user may not confirm → 403.
+    let resp = app
+        .post("/auth/register")
+        .json(&json!({"email": "other@example.com", "name": "Other", "password": "password123"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status() < 300);
+    let resp = app
+        .post("/auth/login")
+        .json(&json!({"email": "other@example.com", "password": "password123"}))
+        .send()
+        .await
+        .unwrap();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let other_key = body["api_key"].as_str().unwrap().to_string();
+    let resp = app
+        .post(&format!("/router/decision/{did}/confirm"))
+        .header("X-API-Key", &other_key)
+        .json(&json!({"correct": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403, "foreign user must not confirm");
+}
+
+#[tokio::test]
+async fn test_router_laya_abstain_falls_through() {
+    // laya abstains on the project question → the fast lane must NOT
+    // act; routing falls through to the (broken-on-purpose) LLM
+    // classifier, i.e. a 502 from the routing LLM call, never a
+    // laya_profile lane.
+    let laya_url = spawn_fake_laya(
+        r#"{"model":"laya-test","answers":{"project":{"type":"choice","choice":"other","confidence":0.4,"abstain":true}},"usage":{}}"#,
+    );
+    let (app, _db) = test_helpers::TestApp::with_laya_config(laya_config(laya_url)).await;
+    let api_key = register_and_login(&app).await;
+    seed_router_profiles(&app, &api_key).await;
+
+    let resp = app
+        .post("/router/message")
+        .header("X-API-Key", &api_key)
+        .json(&json!({"content": "something completely unmoored from any project"}))
+        .send()
+        .await
+        .unwrap();
+    // 502 = fell through to the LLM lane (whose base_url is dead).
+    assert_eq!(resp.status(), 502, "abstention must fall through to the LLM lane");
+}
+
+#[tokio::test]
+async fn test_router_laya_low_confidence_not_accepted() {
+    // p0 with confidence below auto_prob (0.9): not a committed
+    // answer — same fall-through as abstention.
+    let laya_url = spawn_fake_laya(
+        r#"{"model":"laya-test","answers":{"project":{"type":"choice","choice":"p0","confidence":0.55}},"usage":{}}"#,
+    );
+    let (app, _db) = test_helpers::TestApp::with_laya_config(laya_config(laya_url)).await;
+    let api_key = register_and_login(&app).await;
+    seed_router_profiles(&app, &api_key).await;
+
+    let resp = app
+        .post("/router/message")
+        .header("X-API-Key", &api_key)
+        .json(&json!({"content": "marginal routing evidence here"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502, "low-confidence pick must fall through");
+}
+
+#[tokio::test]
+async fn test_router_laya_down_degrades_to_llm_lane() {
+    // Connection-refused URL: the whole fast lane must be invisible.
+    let (app, _db) = test_helpers::TestApp::with_laya_config(laya_config(
+        "http://127.0.0.1:9".to_string(),
+    ))
+    .await;
+    let api_key = register_and_login(&app).await;
+    seed_router_profiles(&app, &api_key).await;
+
+    let resp = app
+        .post("/router/message")
+        .header("X-API-Key", &api_key)
+        .json(&json!({"content": "does the build still pass"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502, "laya down must not break routing");
+}

@@ -73,7 +73,7 @@ impl TestApp {
         harness: forge_api::harness::HarnessState,
         harness_messages: bool,
     ) -> (Self, String) {
-        Self::build_with(None, harness, harness_messages, None, None).await
+        Self::build_with(None, harness, harness_messages, None, None, None).await
     }
 
     /// Create a test application with an explicit embedding endpoint
@@ -91,6 +91,27 @@ impl TestApp {
             true,
             Some(embedding),
             None,
+            None,
+        )
+        .await
+    }
+
+    /// Create a test application with an explicit laya fast-lane
+    /// config (the router tests point it at an in-process fake
+    /// `/v1/systemone` server, or leave it empty to exercise the
+    /// degradation paths). Everything else defaults (API-only,
+    /// disabled harness, cutover on).
+    #[allow(dead_code)]
+    pub async fn with_laya_config(
+        laya: forge_api::laya::LayaConfig,
+    ) -> (Self, String) {
+        Self::build_with(
+            None,
+            forge_api::harness::HarnessState::disabled(),
+            true,
+            None,
+            None,
+            Some(laya),
         )
         .await
     }
@@ -108,6 +129,7 @@ impl TestApp {
             true,
             None,
             Some(wake),
+            None,
         )
         .await
     }
@@ -143,6 +165,7 @@ impl TestApp {
             harness_messages,
             None,
             None,
+            None,
         )
         .await
     }
@@ -152,6 +175,7 @@ impl TestApp {
             web_dir,
             forge_api::harness::HarnessState::disabled(),
             true,
+            None,
             None,
             None,
         )
@@ -164,6 +188,7 @@ impl TestApp {
         harness_messages: bool,
         embedding: Option<forge_api::embedding::EmbeddingConfig>,
         wake: Option<forge_api::wake::WakeConfig>,
+        laya: Option<forge_api::laya::LayaConfig>,
     ) -> (Self, String) {
         // Generate unique database name
         let db_name = format!(
@@ -208,6 +233,7 @@ impl TestApp {
             harness_messages,
             embedding,
             wake,
+            laya,
         )
         .await
     }
@@ -220,6 +246,7 @@ impl TestApp {
         harness_messages: bool,
         embedding: Option<forge_api::embedding::EmbeddingConfig>,
         wake: Option<forge_api::wake::WakeConfig>,
+        laya: Option<forge_api::laya::LayaConfig>,
     ) -> (Self, String) {
         // Create shared components
         //
@@ -283,6 +310,7 @@ impl TestApp {
         )
         .with_harness_messages(harness_messages)
         .with_embedding_config(embedding.unwrap_or_default())
+        .with_laya_config(laya.unwrap_or_default())
         .with_wake_config(wake.unwrap_or_default());
         let state_arc = std::sync::Arc::new(state.clone());
 

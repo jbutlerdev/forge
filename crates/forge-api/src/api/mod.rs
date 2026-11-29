@@ -84,6 +84,16 @@ pub struct AppState {
     /// If the endpoints are unreachable, the router degrades to the
     /// LLM-classification fallback.
     pub embedding_config: crate::embedding::EmbeddingConfig,
+    /// Laya System-One decision client config for the router's fast
+    /// lane (disabled when `FORGE_LAYA_URL` is unset — the router then
+    /// behaves exactly as before). See [`crate::laya`].
+    pub laya_config: crate::laya::LayaConfig,
+    /// Layer-1 semantic cache for the router: repeat utterances (voice
+    /// traffic is relentlessly repetitive) skip every model call on a
+    /// hit. Keys fold the routable-session fingerprint so a new/deleted
+    /// session cannot be shadowed by a stale decision.
+    pub router_cache:
+        std::sync::Arc<tokio::sync::Mutex<crate::laya::DecisionCache>>,
     /// The Node-harness handle (Herd H2.0). Disabled (no sockets,
     /// every harness-backed call → `HarnessError::Unavailable`) when
     /// `FORGE_HARNESS_SOCKET` is unset or the socket is absent — in
@@ -165,6 +175,13 @@ impl AppState {
             bus,
             models_path,
             embedding_config,
+            laya_config: crate::laya::LayaConfig::default(),
+            router_cache: std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::laya::DecisionCache::new(
+                    std::time::Duration::from_secs(600),
+                    2048,
+                ),
+            )),
             harness,
             harness_messages: crate::harness::harness_messages_enabled(),
             wake: crate::wake::WakeConfig::default(),
@@ -186,6 +203,15 @@ impl AppState {
     #[must_use]
     pub fn with_embedding_config(mut self, config: crate::embedding::EmbeddingConfig) -> Self {
         self.embedding_config = config;
+        self
+    }
+
+    /// Override the laya fast-lane config (tests inject a fake
+    /// `/v1/systemone` server; production value comes from env in
+    /// [`Self::with_models_path`]).
+    #[must_use]
+    pub fn with_laya_config(mut self, config: crate::laya::LayaConfig) -> Self {
+        self.laya_config = config;
         self
     }
 
@@ -1585,6 +1611,10 @@ pub fn create_router() -> Router<AppState> {
         // message via a routing LLM call and forwards it to the
         // right session (existing or new). See `api/routing.rs`.
         .route("/router/message", post(routing::route_message))
+        .route(
+            "/router/decision/:id/confirm",
+            post(routing::confirm_decision),
+        )
         .route("/tools/execute", post(execute_tool))
         .route("/tools/execute/stream", post(sse::stream_tool_execution))
         .route(

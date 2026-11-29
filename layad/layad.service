@@ -1,0 +1,30 @@
+[Unit]
+Description=layad — Laya System-One decision endpoint (/v1/systemone)
+Documentation=https://huggingface.co/convaiinnovations/laya
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=layad
+Group=layad
+EnvironmentFile=/etc/layad/layad.env
+ExecStart=/opt/layad/venv/bin/python -m laya.serve
+Restart=on-failure
+RestartSec=3
+# One forward pass is ~33 ms on GPU; keep the CPU budget modest so a
+# decision endpoint never starves the host's real workloads.
+CPUQuota=400%
+MemoryMax=8G
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/layad
+# Model weights cache lives under the service user's HOME
+# (HF_HOME under /opt/layad keeps everything in one place).
+Environment=HOME=/opt/layad
+Environment=HF_HOME=/opt/layad/hf
+
+[Install]
+WantedBy=multi-user.target

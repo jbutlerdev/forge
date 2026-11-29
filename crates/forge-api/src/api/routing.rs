@@ -30,7 +30,7 @@
 //!
 //! If neither source has a base URL, the router returns 400.
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -64,6 +64,13 @@ pub struct RouterResponse {
     /// session was created.
     pub routed_to: &'static str,
     pub reason: String,
+    /// Which lane committed this decision: cache | laya_session |
+    /// laya_profile | semantic | llm. Lets consumers (the voice TTS
+    /// receipt, dashboards) show and audit *how* the message landed.
+    pub lane: &'static str,
+    /// The `routing_decisions` row id, for
+    /// `POST /router/decision/:id/confirm` (the fit-corpus loop).
+    pub decision_id: Option<Uuid>,
 }
 
 // ============================================
@@ -301,6 +308,194 @@ pub async fn route_message(
             .into_response();
     }
 
+    // 3a-0. laya fast lane: open System-One decisions (single forward
+    // pass, calibrated probabilities, abstain) replace the Qwen3
+    // reranker and the LLM classifier whenever the layad endpoint is
+    // configured (FORGE_LAYA_URL, see `crate::laya`). Every step
+    // degrades to the pre-laya lanes on abstention or error, so this
+    // block can only speed routing up, never block it.
+    //
+    // The cache key folds the caller's identity in (the cache is
+    // process-global — one user's utterance must never resolve to
+    // another user's session) AND a fingerprint of the routable
+    // session set (a new/deleted session changes the right answer;
+    // a stale hit must not keep routing to a dead session).
+    if crate::laya::enabled(&state.laya_config) {
+        let fingerprint = session_set_fingerprint(&state.db).await;
+        let cache_key = crate::laya::cache_key(
+            &format!("{}\u{1}{}", user.user_id, payload.content),
+            &fingerprint,
+        );
+
+        // Layer-1 semantic cache: a repeat utterance costs zero
+        // model calls.
+        if let Some(hit) = state.router_cache.lock().await.get(&cache_key) {
+            if let Err((status, msg)) =
+                crate::api::dispatch_message(&state, hit.session_id, &payload.content).await
+            {
+                return (status, Json(serde_json::json!({"error": msg}))).into_response();
+            }
+            tracing::info!("router: cache hit -> session {}", hit.session_id);
+            let decision_id = record_decision(
+                &state,
+                &user,
+                &payload.content,
+                "cache",
+                Some(hit.session_id),
+                Some(hit.profile_id),
+                Some(hit.confidence),
+                &hit.reason,
+            )
+            .await;
+            let pname = profile_name_of(&state.db, hit.profile_id).await;
+            return Json(RouterResponse {
+                session_id: hit.session_id,
+                profile_id: hit.profile_id,
+                profile_name: pname,
+                routed_to: "existing",
+                reason: hit.reason,
+                lane: "cache",
+                decision_id,
+            })
+            .into_response();
+        }
+
+        // Fast lane A — session continuation. Embedding recall
+        // (cosine top-K) still supplies the candidates: laya is a
+        // decision model, not a retriever. Its batched `noul` answers
+        // replace the reranker's LLM-as-judge verdicts with one
+        // calibrated forward pass over all candidates.
+        if let Some(candidates) = recall_candidates(&state, &payload.content, 5).await {
+            let pairs: Vec<(Uuid, String)> = candidates
+                .iter()
+                .map(|c| (c.session_id, c.summary.clone()))
+                .collect();
+            if let Some((matched, prob)) =
+                crate::laya::session_match(&state.laya_config, &payload.content, &pairs).await
+            {
+                // Same tenancy check as the semantic lane (legacy
+                // NULL-owned and foreign sessions are not routable).
+                let s: Option<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
+                    "SELECT id, profile_id, user_id FROM sessions WHERE id = $1",
+                )
+                .bind(matched)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten();
+                if let Some((sid, pid, _owner)) = s.filter(|(_, _, owner)| can_access(&user, *owner))
+                {
+                    if let Err((status, msg)) =
+                        crate::api::dispatch_message(&state, sid, &payload.content).await
+                    {
+                        return (status, Json(serde_json::json!({"error": msg}))).into_response();
+                    }
+                    let reason = format!("laya session match (p={prob:.3})");
+                    let decision_id = record_decision(
+                        &state,
+                        &user,
+                        &payload.content,
+                        "laya_session",
+                        Some(sid),
+                        Some(pid),
+                        Some(prob),
+                        &reason,
+                    )
+                    .await;
+                    state.router_cache.lock().await.insert(
+                        cache_key.clone(),
+                        crate::laya::CachedDecision {
+                            session_id: sid,
+                            profile_id: pid,
+                            lane: "laya_session",
+                            confidence: prob,
+                            reason: reason.clone(),
+                        },
+                    );
+                    tracing::info!("router: laya fast lane -> existing session {sid} (p={prob:.3})");
+                    let pname = profile_name_of(&state.db, pid).await;
+                    return Json(RouterResponse {
+                        session_id: sid,
+                        profile_id: pid,
+                        profile_name: pname,
+                        routed_to: "existing",
+                        reason,
+                        lane: "laya_session",
+                        decision_id,
+                    })
+                    .into_response();
+                }
+            }
+        }
+
+        // Fast lane B — project/profile pick for a new conversation.
+        // One `choice` question over the caller-accessible profiles
+        // plus an explicit `other` option; `other`, abstention, or a
+        // sub-threshold answer all fall through to LLM classification.
+        let pickable: Vec<(String, String, Option<String>)> = accessible_profiles(&user, &profiles)
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (format!("p{i}"), p.name.clone(), p.description.clone()))
+            .collect();
+        if let Some((key, prob)) =
+            crate::laya::profile_pick(&state.laya_config, &payload.content, &pickable).await
+        {
+            if let Some(idx) = key.strip_prefix('p').and_then(|s| s.parse::<usize>().ok()) {
+                if let Some(profile) = accessible_profiles(&user, &profiles).get(idx) {
+                    match create_new_session(&state, user.user_id, &profile.id, &profile.name).await
+                    {
+                        Ok(sid) => {
+                            if let Err((status, msg)) =
+                                crate::api::dispatch_message(&state, sid, &payload.content).await
+                            {
+                                return (status, Json(serde_json::json!({"error": msg})))
+                                    .into_response();
+                            }
+                            let reason =
+                                format!("laya project pick: {} (p={prob:.3})", profile.name);
+                            let decision_id = record_decision(
+                                &state,
+                                &user,
+                                &payload.content,
+                                "laya_profile",
+                                Some(sid),
+                                Some(profile.id),
+                                Some(prob),
+                                &reason,
+                            )
+                            .await;
+                            state.router_cache.lock().await.insert(
+                                cache_key,
+                                crate::laya::CachedDecision {
+                                    session_id: sid,
+                                    profile_id: profile.id,
+                                    lane: "laya_profile",
+                                    confidence: prob,
+                                    reason: reason.clone(),
+                                },
+                            );
+                            tracing::info!(
+                                "router: laya fast lane -> new session {sid} on profile {} (p={prob:.3})",
+                                profile.name
+                            );
+                            return Json(RouterResponse {
+                                session_id: sid,
+                                profile_id: profile.id,
+                                profile_name: profile.name.clone(),
+                                routed_to: "new",
+                                reason,
+                                lane: "laya_profile",
+                                decision_id,
+                            })
+                            .into_response();
+                        }
+                        Err(msg) => return session_create_err(msg),
+                    }
+                }
+            }
+        }
+    }
+
     // 3a. Try semantic routing first: embed the message, cosine-retrieve
     // the top-5 sessions from session_embeddings, rerank with
     // Qwen3-Reranker-4B. If a match is found, route there directly —
@@ -331,15 +526,29 @@ pub async fn route_message(
             {
                 return (status, Json(serde_json::json!({"error": msg}))).into_response();
             }
+            let reason = format!(
+                "Semantic match (cosine {:.3}): {}",
+                candidate.score, candidate.summary
+            );
+            let decision_id = record_decision(
+                &state,
+                &user,
+                &payload.content,
+                "semantic",
+                Some(sid),
+                Some(pid),
+                Some(candidate.score as f64),
+                &reason,
+            )
+            .await;
             return Json(RouterResponse {
                 session_id: sid,
                 profile_id: pid,
                 profile_name: pname,
                 routed_to: "existing",
-                reason: format!(
-                    "Semantic match (cosine {:.3}): {}",
-                    candidate.score, candidate.summary
-                ),
+                reason,
+                lane: "semantic",
+                decision_id,
             })
             .into_response();
         }
@@ -544,12 +753,25 @@ pub async fn route_message(
 
     // 8. Return the routing result. The client opens SSE on the
     // returned session_id to see the agent's response.
+    let decision_id = record_decision(
+        &state,
+        &user,
+        &payload.content,
+        "llm",
+        Some(session_id),
+        Some(profile_id),
+        None,
+        &decision.reason,
+    )
+    .await;
     Json(RouterResponse {
         session_id,
         profile_id,
         profile_name,
         routed_to,
         reason: decision.reason,
+        lane: "llm",
+        decision_id,
     })
     .into_response()
 }
@@ -659,25 +881,23 @@ async fn create_new_session(
 // Semantic routing (embedding recall + reranker)
 // ============================================
 
-/// Try semantic routing: embed the message, cosine-retrieve the top-K
-/// sessions from `session_embeddings`, rerank each (message, summary)
-/// pair, and return the best match. Returns `None` if there are no
-/// embeddings, the embedding endpoint is unreachable, or no candidate
-/// scores "yes" from the reranker.
-///
-/// `k` is the number of candidates to rerank (recall depth). 5 is a
-/// good default — enough recall without overloading the reranker.
-async fn semantic_route(state: &AppState, message: &str, k: usize) -> Option<RoutingCandidate> {
-    // 1. Embed the incoming message.
+/// Embedding recall only: embed the message, cosine-rank all stored
+/// session summaries, return the top-K `(session_id, summary)` pairs.
+/// `None` when embeddings are disabled/down or nothing is embedded
+/// yet. Shared by the reranker lane and the laya fast lane (laya is a
+/// decision model, not a retriever — recall stays embedding-based).
+async fn recall_candidates(
+    state: &AppState,
+    message: &str,
+    k: usize,
+) -> Option<Vec<RoutingCandidate>> {
     let query_vec = match crate::embedding::embed(&state.embedding_config, message).await {
         Ok(v) => v,
         Err(e) => {
-            tracing::info!("router: embedding unavailable, falling back to LLM: {}", e);
+            tracing::info!("router: embedding unavailable, falling back: {}", e);
             return None;
         }
     };
-
-    // 2. Load all session embeddings.
     let rows: Vec<SessionEmbeddingRow> = match sqlx::query_as::<_, SessionEmbeddingRow>(
         "SELECT session_id, embedding, summary FROM session_embeddings",
     )
@@ -690,13 +910,10 @@ async fn semantic_route(state: &AppState, message: &str, k: usize) -> Option<Rou
             return None;
         }
     };
-
     if rows.is_empty() {
-        tracing::debug!("router: no session embeddings yet, falling back to LLM");
+        tracing::debug!("router: no session embeddings yet");
         return None;
     }
-
-    // 3. Cosine similarity -> rank all -> take top-K.
     let mut candidates: Vec<RoutingCandidate> = rows
         .into_iter()
         .map(|r| RoutingCandidate {
@@ -710,7 +927,185 @@ async fn semantic_route(state: &AppState, message: &str, k: usize) -> Option<Rou
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let top_k: Vec<RoutingCandidate> = candidates.into_iter().take(k).collect();
+    Some(
+        candidates
+            .into_iter()
+            .take(k)
+            .collect(),
+    )
+}
+
+/// The caller-accessible subset of profiles (owner-or-admin). The laya
+/// fast lane must only present profiles the caller may actually use.
+fn accessible_profiles<'a>(user: &AuthenticatedUser, profiles: &'a [Profile]) -> Vec<&'a Profile> {
+    profiles
+        .iter()
+        .filter(|p| can_access(user, p.user_id))
+        .collect()
+}
+
+/// Profile display name (router responses are best-effort on this).
+async fn profile_name_of(db: &sqlx::PgPool, profile_id: Uuid) -> String {
+    sqlx::query_scalar::<_, String>("SELECT name FROM profiles WHERE id = $1")
+        .bind(profile_id)
+        .fetch_one(db)
+        .await
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+/// Fingerprint of the routable-session set for the routing cache key:
+/// (count, newest update) of `session_embeddings`. Any create/delete
+/// changes the count; any summary refresh changes the timestamp — so
+/// a stale routing decision can never outlive the session set it was
+/// computed against by more than the cache TTL (a refresh-only change
+/// invalidates conservatively, which is fine).
+async fn session_set_fingerprint(db: &sqlx::PgPool) -> String {
+    let row: Option<(i64, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+        "SELECT count(*), max(updated_at) FROM session_embeddings",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    match row {
+        Some((count, Some(ts))) => format!("{count}:{}", ts.to_rfc3339()),
+        Some((count, None)) => format!("{count}:-"),
+        None => "0:-".to_string(),
+    }
+}
+
+/// Record a routing decision (migration 036). Best-effort: a failure
+/// to record must never fail the routing itself. Returns the row id
+/// when it lands (the client uses it for `/router/decision/:id/confirm`).
+async fn record_decision(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    content: &str,
+    lane: &str,
+    session_id: Option<Uuid>,
+    profile_id: Option<Uuid>,
+    confidence: Option<f64>,
+    reason: &str,
+) -> Option<Uuid> {
+    let row = sqlx::query_as::<_, (Uuid,)>(
+        r#"INSERT INTO routing_decisions (user_id, content, lane, session_id, profile_id, confidence, reason)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           RETURNING id"#,
+    )
+    .bind(user.user_id)
+    .bind(content)
+    .bind(lane)
+    .bind(session_id)
+    .bind(profile_id)
+    .bind(confidence)
+    .bind(reason)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    row.map(|(id,)| id)
+}
+
+/// Body of `POST /router/decision/:id/confirm`.
+#[derive(Debug, Deserialize)]
+pub struct ConfirmRequest {
+    /// `true` = the routing was right, `false` = wrong (the labeled
+    /// signal the laya fit corpus consumes).
+    pub correct: bool,
+}
+
+/// `POST /router/decision/:id/confirm` — judge a routing decision.
+/// Tenancy: owner-or-admin (same rule as the decision's creator).
+/// Judged rows are exported by `layad/fit.py` to calibrate/fit the
+/// laya decision head on lab traffic; they also power the routing
+/// accuracy metrics the rollout gates on (docs/ROUTING.md).
+pub async fn confirm_decision(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<ConfirmRequest>,
+) -> Response {
+    let user: AuthenticatedUser = match extract_auth_user(&state.db, &headers).await {
+        Ok(u) => u,
+        Err(_) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({"error": "Unauthorized"})),
+            )
+                .into_response();
+        }
+    };
+    let owner: Option<(Option<Uuid>,)> =
+        match sqlx::query_as("SELECT user_id FROM routing_decisions WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await
+        {
+            Ok(row) => row,
+            Err(e) => {
+                tracing::error!("router/confirm: db error looking up decision {id}: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": "Database error"})),
+                )
+                    .into_response();
+            }
+        };
+    let Some((owner_id,)) = owner else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "No such routing decision"})),
+        )
+            .into_response();
+    };
+    if !(user.role == "admin" || owner_id == Some(user.user_id)) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Forbidden"})),
+        )
+            .into_response();
+    }
+    if let Err(e) = sqlx::query("UPDATE routing_decisions SET confirmed = $1 WHERE id = $2")
+        .bind(payload.correct)
+        .bind(id)
+        .execute(&state.db)
+        .await
+    {
+        tracing::error!("router/confirm: failed to update decision {id}: {e}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "Database error"})),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "confirmed": payload.correct,
+    }))
+    .into_response()
+}
+
+/// Truncate a possibly-large error body for log/response use
+/// (char-safe; also used by `crate::laya`).
+pub(crate) fn truncate_report(s: &str, max_chars: usize) -> String {
+    truncate_chars(s, max_chars)
+}
+
+/// Try semantic routing: embedding recall (top-K) then rerank each
+/// (message, summary) pair.
+///
+/// `k` is the number of candidates to rerank (recall depth). 5 is a
+/// good default — enough recall without overloading the reranker.
+async fn semantic_route(state: &AppState, message: &str, k: usize) -> Option<RoutingCandidate> {
+    // 1–3. Embedding recall (embed → cosine rank → top-K).
+    let top_k = match recall_candidates(state, message, k).await {
+        Some(t) => t,
+        None => {
+            tracing::info!("router: recall unavailable, falling back to LLM");
+            return None;
+        }
+    };
 
     // 4. Rerank each candidate: is this session relevant to the message?
     for candidate in &top_k {

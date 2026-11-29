@@ -10,6 +10,7 @@ pub mod embedding;
 pub mod filewatch;
 pub mod harness;
 pub mod harness_migration;
+pub mod laya;
 pub mod logging;
 pub mod memory;
 pub mod memory_capture;
