@@ -18,43 +18,43 @@
 -- next_seq = next commit sequence (commit). Read + advance inside the
 -- commit transaction (SELECT ... FOR UPDATE), single row → no gaps
 -- beyond aborted commits, and mintId's exactness comes from the same row.
-CREATE TABLE durable_metadata (
+CREATE TABLE IF NOT EXISTS durable_metadata (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     next_id TEXT NOT NULL,          -- TEXT: safe past 2^53 (cf. sqlite schema note)
     next_seq BIGINT NOT NULL
 );
-INSERT INTO durable_metadata (singleton, next_id, next_seq) VALUES (1, '2', 1);
+INSERT INTO durable_metadata (singleton, next_id, next_seq) VALUES (1, '2', 1) ON CONFLICT (singleton) DO NOTHING;
 
 -- Global ID ownership: one row per claimed record ID + its type. The
 -- concurrency rules (conversation/entry/document ids are exclusive;
 -- task/submission may share an id across types but not within) are
 -- enforced in storage code inside the commit transaction; the PK gives
 -- the race-free anchor.
-CREATE TABLE durable_record_ids (
+CREATE TABLE IF NOT EXISTS durable_record_ids (
     id BIGINT PRIMARY KEY,
     record_type TEXT NOT NULL CHECK (record_type IN ('conversation', 'entry', 'task', 'submission', 'document'))
 );
 
-CREATE TABLE durable_conversations (
+CREATE TABLE IF NOT EXISTS durable_conversations (
     id BIGINT PRIMARY KEY,
     owner_conversation_id BIGINT,
     owner_task_id BIGINT,
     record TEXT NOT NULL
 );
-CREATE INDEX durable_conversations_by_owner_conversation ON durable_conversations (owner_conversation_id, id);
-CREATE INDEX durable_conversations_by_owner_task ON durable_conversations (owner_task_id, id);
+CREATE INDEX IF NOT EXISTS durable_conversations_by_owner_conversation ON durable_conversations (owner_conversation_id, id);
+CREATE INDEX IF NOT EXISTS durable_conversations_by_owner_task ON durable_conversations (owner_task_id, id);
 
-CREATE TABLE durable_entries (
+CREATE TABLE IF NOT EXISTS durable_entries (
     id BIGINT PRIMARY KEY,
     conversation_id BIGINT NOT NULL,
     head BIGINT,
     commit_seq BIGINT NOT NULL,
     record TEXT NOT NULL
 );
-CREATE INDEX durable_entries_by_conversation ON durable_entries (conversation_id, id DESC);
-CREATE INDEX durable_entry_heads_by_conversation ON durable_entries (conversation_id, id DESC) WHERE head IS NOT NULL;
+CREATE INDEX IF NOT EXISTS durable_entries_by_conversation ON durable_entries (conversation_id, id DESC);
+CREATE INDEX IF NOT EXISTS durable_entry_heads_by_conversation ON durable_entries (conversation_id, id DESC) WHERE head IS NOT NULL;
 
-CREATE TABLE durable_tasks (
+CREATE TABLE IF NOT EXISTS durable_tasks (
     id BIGINT PRIMARY KEY,
     conversation_id BIGINT NOT NULL,
     kind TEXT NOT NULL,
@@ -63,13 +63,13 @@ CREATE TABLE durable_tasks (
     background BOOLEAN NOT NULL,
     record TEXT NOT NULL
 );
-CREATE INDEX durable_tasks_by_status ON durable_tasks (status, id);
-CREATE INDEX durable_tasks_by_conversation ON durable_tasks (conversation_id, id);
-CREATE INDEX durable_tasks_by_kind ON durable_tasks (kind, id);
-CREATE INDEX durable_tasks_by_abort_requested ON durable_tasks (abort_requested, id);
-CREATE INDEX durable_tasks_by_background ON durable_tasks (background, id);
+CREATE INDEX IF NOT EXISTS durable_tasks_by_status ON durable_tasks (status, id);
+CREATE INDEX IF NOT EXISTS durable_tasks_by_conversation ON durable_tasks (conversation_id, id);
+CREATE INDEX IF NOT EXISTS durable_tasks_by_kind ON durable_tasks (kind, id);
+CREATE INDEX IF NOT EXISTS durable_tasks_by_abort_requested ON durable_tasks (abort_requested, id);
+CREATE INDEX IF NOT EXISTS durable_tasks_by_background ON durable_tasks (background, id);
 
-CREATE TABLE durable_submissions (
+CREATE TABLE IF NOT EXISTS durable_submissions (
     id BIGINT PRIMARY KEY,
     conversation_id BIGINT NOT NULL,
     request_id TEXT,
@@ -79,11 +79,11 @@ CREATE TABLE durable_submissions (
 -- The exactly-once dedup key (submissionByRequest): conversation-scoped
 -- request ids. Plain (non-unique) index mirrors sqlite; dedup admission
 -- is decided by the harness inside the commit transaction.
-CREATE INDEX durable_submissions_by_request ON durable_submissions (conversation_id, request_id);
-CREATE INDEX durable_submissions_by_conversation ON durable_submissions (conversation_id, id);
-CREATE INDEX durable_submissions_by_status ON durable_submissions (status, id);
+CREATE INDEX IF NOT EXISTS durable_submissions_by_request ON durable_submissions (conversation_id, request_id);
+CREATE INDEX IF NOT EXISTS durable_submissions_by_conversation ON durable_submissions (conversation_id, id);
+CREATE INDEX IF NOT EXISTS durable_submissions_by_status ON durable_submissions (status, id);
 
-CREATE TABLE durable_documents (
+CREATE TABLE IF NOT EXISTS durable_documents (
     id BIGINT PRIMARY KEY,
     kind TEXT NOT NULL,
     family INTEGER NOT NULL CHECK (family IN (0, 1)),
@@ -94,12 +94,12 @@ CREATE TABLE durable_documents (
     retired_at BIGINT,
     record TEXT NOT NULL
 );
-CREATE INDEX durable_documents_by_address
+CREATE INDEX IF NOT EXISTS durable_documents_by_address
     ON durable_documents (kind, scope_kind, owner_id, family, key_value, created_at DESC, retired_at);
-CREATE INDEX durable_documents_by_scope ON durable_documents (scope_kind, owner_id, id);
-CREATE INDEX durable_documents_by_scope_kind ON durable_documents (scope_kind, owner_id, kind, id);
+CREATE INDEX IF NOT EXISTS durable_documents_by_scope ON durable_documents (scope_kind, owner_id, id);
+CREATE INDEX IF NOT EXISTS durable_documents_by_scope_kind ON durable_documents (scope_kind, owner_id, kind, id);
 
-CREATE TABLE durable_document_revisions (
+CREATE TABLE IF NOT EXISTS durable_document_revisions (
     document_id BIGINT NOT NULL,
     seq BIGINT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('base', 'delta')),
@@ -107,4 +107,4 @@ CREATE TABLE durable_document_revisions (
     content TEXT NOT NULL,
     PRIMARY KEY (document_id, seq)
 );
-CREATE INDEX durable_document_revisions_by_kind ON durable_document_revisions (document_id, kind, seq DESC);
+CREATE INDEX IF NOT EXISTS durable_document_revisions_by_kind ON durable_document_revisions (document_id, kind, seq DESC);

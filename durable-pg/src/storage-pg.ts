@@ -249,6 +249,22 @@ export class PgStorage implements Storage {
 					version INTEGER NOT NULL CHECK (version >= 0)
 				)`,
 			);
+			// Self-heal legacy databases: durable_schema created by an older
+			// build WITHOUT the singleton PRIMARY KEY. CREATE TABLE IF NOT
+			// EXISTS never backfills constraints, and the INSERT below's
+			// ON CONFLICT target then fails with "no unique or exclusion
+			// constraint matching the ON CONFLICT specification" (observed on
+			// the live forge DB after the 2026-11-29 harness rollout).
+			await client.query(
+				`DO $$ BEGIN
+					IF NOT EXISTS (
+						SELECT 1 FROM pg_constraint
+						WHERE conrelid = 'durable_schema'::regclass AND contype = 'p'
+					) THEN
+						ALTER TABLE durable_schema ADD PRIMARY KEY (singleton);
+					END IF;
+				END $$`,
+			);
 			await client.query("INSERT INTO durable_schema (singleton, version) VALUES (1, 0) ON CONFLICT (singleton) DO NOTHING");
 			const current = Number(
 				(await client.query<{ version: number }>("SELECT version FROM durable_schema WHERE singleton = 1")).rows[0]!
