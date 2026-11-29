@@ -67,6 +67,7 @@ st, body = get("/health")
 check("GET /health", st == 200, f"{st} {body}")
 
 # 2. noul — the session-continuation question shape forge's fast lane A uses.
+#    Live 0.5.7 answers `noul` as the calibrated P(true) FLOAT, not a bool.
 st, body = post(
     "/v1/systemone",
     {
@@ -82,11 +83,16 @@ st, body = post(
 ans = (body.get("answers") or {}).get("continues") or {}
 check(
     "POST /v1/systemone noul",
-    st == 200 and ans.get("type") == "noul" and isinstance(ans.get("noul"), bool),
+    st == 200
+    and ans.get("type") == "noul"
+    and isinstance(ans.get("noul"), (int, float))
+    and 0.0 <= float(ans.get("noul", -1)) <= 1.0,
     f"{st} {body}",
 )
 
-# 3. choice — the project-picker shape fast lane B uses (incl. `other`).
+# 3. choice — the project-picker shape fast lane B uses. The wire form
+#    is `criteria` (label -> description dict); `other` must be an
+#    explicit option.
 st, body = post(
     "/v1/systemone",
     {
@@ -95,11 +101,11 @@ st, body = post(
             "project": {
                 "type": "choice",
                 "instructions": "Which project should handle the USER MESSAGE below?",
-                "choices": [
-                    {"key": "p0", "description": "lab: Proxmox gitops, CTs, PBS, nodes, daemons"},
-                    {"key": "p1", "description": "forge: durable coding-agent platform, Rust axum API"},
-                    {"key": "other", "description": "None of the above"},
-                ],
+                "criteria": {
+                    "p0": "lab: Proxmox gitops, CTs, PBS, nodes, daemons",
+                    "p1": "forge: durable coding-agent platform, Rust axum API",
+                    "other": "None of the above",
+                },
             }
         },
     },

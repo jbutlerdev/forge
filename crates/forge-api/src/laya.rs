@@ -76,8 +76,13 @@ pub fn enabled(config: &LayaConfig) -> bool {
 // ============================================
 
 /// A typed question. Types (mirroring the SystemOne schema):
-/// `noul` (P(yes) for `instructions`), `choice` (exactly one of
-/// `choices`), `score`, `set`. The router uses `noul` and `choice`.
+/// `noul` (P(true) for `instructions`), `choice` (exactly one of
+/// `criteria`), `score`, `set`. The router uses `noul` and `choice`.
+///
+/// Wire shape verified against a live `laya[serve]==0.5.7`:
+/// a `choice` question takes **`criteria`** — a dict of `label ->
+/// description` (or a bare list of labels) — NOT a `choices` array
+/// (anything else 422s with "a choice question takes 'criteria'...").
 #[derive(Debug, Clone, Serialize)]
 pub struct Question {
     #[serde(rename = "type")]
@@ -85,14 +90,7 @@ pub struct Question {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub choices: Option<Vec<Choice>>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Choice {
-    pub key: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    pub criteria: Option<Value>,
 }
 
 impl Question {
@@ -100,23 +98,26 @@ impl Question {
         Self {
             qtype: "noul".to_string(),
             instructions: Some(instructions.into()),
-            choices: None,
+            criteria: None,
         }
     }
 
+    /// One `choice` question over labeled options. `criteria` is a
+    /// JSON object mapping each label to its description — this is
+    /// what laya reads to score the options, so the description text
+    /// IS the routing signal.
     pub fn choice(
         instructions: impl Into<String>,
         choices: impl IntoIterator<Item = (String, Option<String>)>,
     ) -> Self {
+        let mut criteria = serde_json::Map::new();
+        for (label, description) in choices {
+            criteria.insert(label, Value::String(description.unwrap_or_default()));
+        }
         Self {
             qtype: "choice".to_string(),
             instructions: Some(instructions.into()),
-            choices: Some(
-                choices
-                    .into_iter()
-                    .map(|(key, description)| Choice { key, description })
-                    .collect(),
-            ),
+            criteria: Some(Value::Object(criteria)),
         }
     }
 }
@@ -133,8 +134,10 @@ pub struct Answer {
     pub kind: Option<String>,
     #[serde(default)]
     pub choice: Option<String>,
+    /// laya's `noul` answer is the **calibrated P(true)** as a float
+    /// (0.0..=1.0) — not a bool. `yes()` thresholds it at 0.5.
     #[serde(default)]
-    pub noul: Option<bool>,
+    pub noul: Option<f64>,
     #[serde(default)]
     pub confidence: Option<f64>,
     #[serde(default)]
@@ -157,29 +160,61 @@ pub struct Answer {
 
 impl Answer {
     /// Best available calibrated probability for this answer.
+    ///
+    /// The `probabilities` map is the honest signal: it is the model's
+    /// softmax over the options and its argmax is what `choice`/`yes()`
+    /// commit to. The top-level `confidence`/`answer_confidence` are
+    /// derived from laya's conformal set + fitted temperature band and
+    /// are documented (by laya itself) as the thing NOT to gate on —
+    /// observed live they can badly under-report the committed pick
+    /// (0.16 reported vs 0.42 actual) while still ranking correctly.
+    /// So we read probabilities first and only fall back to the
+    /// reported confidence when a probabilities map is absent.
     pub fn prob(&self) -> f64 {
-        if let Some(p) = self.answer_confidence {
-            return p;
-        }
-        if let Some(c) = self.confidence {
-            return c;
-        }
         match (self.kind.as_deref(), &self.probabilities) {
-            (Some("choice"), Some(probs)) => {
-                match self.choice.as_deref().and_then(|k| probs.get(k)) {
-                    Some(p) => *p,
-                    None => probs.values().cloned().fold(0.0f64, f64::max),
+            (Some("choice"), Some(probs)) => self
+                .choice
+                .as_deref()
+                .and_then(|k| probs.get(k))
+                .copied()
+                // No `choice` label but a probabilities map: the top
+                // probability is the implied pick.
+                .or_else(|| Some(probs.values().cloned().fold(0.0f64, f64::max)))
+                .unwrap_or(0.0),
+            // noul probabilities are keyed by the semantic pair
+            // [false, true]; older projections used yes/no. For a YES
+            // commit the honest probability is P(true), NOT the
+            // reported confidence (which is P(chosen label)).
+            (Some("noul"), Some(probs)) => probs
+                .get("true")
+                .or_else(|| probs.get("yes"))
+                .copied()
+                .or_else(|| self.noul.map(|p| p.max(1.0 - p)))
+                .unwrap_or(0.0),
+            _ => {
+                // No probabilities map (strict Jev projection): fall
+                // back to the reported confidence, then the noul float.
+                if let Some(p) = self.answer_confidence {
+                    return p;
                 }
+                if let Some(c) = self.confidence {
+                    return c;
+                }
+                self.noul.map(|p| p.max(1.0 - p)).unwrap_or(0.0)
             }
-            (Some("noul"), Some(probs)) => probs.get("yes").copied().unwrap_or(0.0),
-            _ => 0.0,
         }
     }
 
-    /// True when the answer is a committed YES (noul) — laya answered
-    /// affirmatively.
+    /// True when the answer is a committed YES (noul) — laya put at
+    /// least half the probability mass on `true`.
     pub fn yes(&self) -> bool {
-        self.noul.unwrap_or(false)
+        if let Some(p) = self.noul {
+            return p >= 0.5;
+        }
+        self.probabilities
+            .as_ref()
+            .and_then(|p| p.get("true").or_else(|| p.get("yes")))
+            .is_some_and(|v| *v >= 0.5)
     }
 
     /// The fast-lane gate: laya's own guidance is "gate on `route`,
@@ -466,7 +501,9 @@ mod tests {
 
     #[test]
     fn noul_answer_prob_and_yes() {
-        let a = answer(serde_json::json!({"type":"noul","noul":true,"confidence":0.97}));
+        // Live 0.5.7 shape: noul is P(true) as a float, confidence
+        // = P(predicted label).
+        let a = answer(serde_json::json!({"type":"noul","noul":0.97,"confidence":0.97}));
         assert!(a.yes());
         assert!((a.prob() - 0.97).abs() < 1e-9);
         assert!(a.accepted(0.9));
@@ -475,8 +512,29 @@ mod tests {
 
     #[test]
     fn noul_no_abstains() {
-        let a = answer(serde_json::json!({"type":"noul","noul":false,"confidence":0.98}));
+        // P(true) below 0.5 = a committed NO: never a yes-vote even
+        // though its confidence (1 - 0.02) is high.
+        let a = answer(serde_json::json!({"type":"noul","noul":0.02,"confidence":0.98}));
         assert!(!a.yes());
+        assert!(a.accepted(0.9)); // confident NO — accepted, just not a YES
+    }
+
+    #[test]
+    fn noul_probabilities_keyed_true_false() {
+        let a = answer(serde_json::json!({
+            "type":"noul","probabilities":{"false":0.03,"true":0.97}
+        }));
+        assert!(a.yes());
+        assert!((a.prob() - 0.97).abs() < 1e-9);
+    }
+
+    #[test]
+    fn noul_strict_shape_prob_from_float() {
+        // Strict Jev projection: {type, noul} only — prob falls back
+        // to max(p, 1-p) of the float.
+        let a = answer(serde_json::json!({"type":"noul","noul":0.02}));
+        assert!(!a.yes());
+        assert!((a.prob() - 0.98).abs() < 1e-9);
     }
 
     #[test]
@@ -491,9 +549,22 @@ mod tests {
     }
 
     #[test]
+    fn probabilities_outrank_reported_confidence() {
+        // Live 0.5.7 observation: `confidence` can under-report the
+        // committed pick badly (uncalibrated temperature map) while
+        // `probabilities` stays honest. prob() must follow the map.
+        let a = answer(serde_json::json!({
+            "type":"choice","choice":"lab",
+            "confidence":0.16,
+            "probabilities":{"lab":0.42,"forge":0.09,"visalgo":0.09,"other":0.40}
+        }));
+        assert!((a.prob() - 0.42).abs() < 1e-9);
+    }
+
+    #[test]
     fn answer_confidence_wins_over_confidence() {
         let a = answer(serde_json::json!({
-            "type":"noul","noul":true,"confidence":0.5,"answer_confidence":0.95
+            "type":"noul","noul":0.95,"confidence":0.5,"answer_confidence":0.95
         }));
         assert!((a.prob() - 0.95).abs() < 1e-9);
     }
@@ -501,7 +572,7 @@ mod tests {
     #[test]
     fn route_review_is_never_accepted() {
         let a = answer(serde_json::json!({
-            "type":"noul","noul":true,"confidence":0.99,"route":"review"
+            "type":"noul","noul":0.99,"confidence":0.99,"route":"review"
         }));
         assert!(!a.accepted(0.5));
     }
@@ -509,7 +580,7 @@ mod tests {
     #[test]
     fn route_auto_accepted() {
         let a = answer(serde_json::json!({
-            "type":"noul","noul":true,"confidence":0.95,"route":"auto"
+            "type":"noul","noul":0.95,"confidence":0.95,"route":"auto"
         }));
         assert!(a.accepted(0.9));
     }
@@ -527,7 +598,7 @@ mod tests {
     #[test]
     fn abstain_is_never_accepted() {
         let a = answer(serde_json::json!({
-            "type":"noul","noul":true,"confidence":0.99,"abstain":true
+            "type":"noul","noul":0.99,"confidence":0.99,"abstain":true
         }));
         assert!(!a.accepted(0.5));
     }
@@ -535,8 +606,8 @@ mod tests {
     #[test]
     fn unknown_fields_tolerated() {
         let a = answer(serde_json::json!({
-            "type":"noul","noul":true,"confidence":0.9,
-            "action":{"head":"auto"},"routing":{"anything":true},"brand_new":1
+            "type":"noul","noul":0.9,"confidence":0.9,
+            "action":{"act_probability":1.0},"routing":{"anything":true},"brand_new":1
         }));
         assert!(a.accepted(0.8));
     }
@@ -598,15 +669,17 @@ mod tests {
 
     #[test]
     fn question_serde_shape() {
+        // The live server refuses `choices`; `criteria` is the wire
+        // form (label -> description object).
         let q = Question::choice("pick", [("p0".to_string(), Some("lab".to_string()))]);
         let json = serde_json::to_value(&q).unwrap();
         assert_eq!(json["type"], "choice");
-        assert_eq!(json["choices"][0]["key"], "p0");
-        assert_eq!(json["choices"][0]["description"], "lab");
+        assert_eq!(json["criteria"]["p0"], "lab");
+        assert!(json.get("choices").is_none());
         let n = Question::noul("does it?");
         let json = serde_json::to_value(&n).unwrap();
         assert_eq!(json["type"], "noul");
-        assert!(json.get("choices").is_none());
+        assert!(json.get("criteria").is_none());
     }
 
     #[test]
