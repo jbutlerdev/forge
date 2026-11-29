@@ -36,17 +36,16 @@ Embedding *retrieval* (Qwen3-Embedding top-K recall) stays: laya is a
 decision model, not a retriever. See `docs/ROUTING.md` in the lab repo
 for the full lane map and rollout gates.
 
-## Deploy (recommended: Debian CT 212 on smol, gitops-scaffolded)
+## Deploy (live: pve-alc CT 212, 10.10.199.161)
 
-The lab's on-ramp is the gitops CT scaffold in the **lab** repo at
-`ct/layad/` (Debian 13, `state = "stopped"` until its first-boot pip
-install has been watched once — smol's J4115 is thermally marginal, so
-start it outside the backup quiet window and keep the `cpulimit: 1`
-the scaffold sets). The CT runs this package's unit + env layout.
-
-The 421M ModernBERT-large encoder fits CPU-only (6.4 GB RAM, ~33 ms
-per pass on GPU), so **vram** (the 3090 box) is the performance
-alternative — run the same unit there — or any Debian box works.
+**Deployed 2026-11-29** as hand-managed Proxmox CT 212 on the **pve-alc**
+node (Apple Silicon → Debian 13 **arm64**, `10.10.199.161:8321`). The
+full creation record + field findings (arm64 torch CUDA trap → cpu-index,
+6 GB memory floor for the load peak, alias-vs-Hub-id) are in the lab
+repo's **`ct/layad/README.md`**; `ct/layad/provision-debian.sh` is the
+day-to-day installer (it converges this package's unit + env layout).
+The manual recipe below remains the from-scratch reference for any other
+host.
 
 ```bash
 # on the host
@@ -59,7 +58,11 @@ python3 -m venv /opt/layad/venv
 sudo tee /etc/layad/layad.env >/dev/null <<'ENV'
 LAYA_PORT=8321
 LAYA_API_KEY=<openssl rand -hex 24>
-LAYA_DEFAULT_MODEL=convaiinnovations/laya
+# NOTE the vocabulary: LAYA_DEFAULT_MODEL takes the server's registered
+# ALIAS (`laya`, `multilingual`, `typed-decisions`), NOT the Hub repo id
+# — `Agent()` in Python takes `convaiinnovations/laya`, the server
+# crash-loops on it.
+LAYA_DEFAULT_MODEL=laya
 LAYA_AUTO_TASK=0
 LAYA_LOG_LEVEL=info
 ENV
