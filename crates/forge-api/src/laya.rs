@@ -315,7 +315,13 @@ pub async fn session_match(
         );
         key_to_session.insert(key, *sid);
     }
-    let answers = decide(config, message, &questions).await.ok()?;
+    let answers = match decide(config, message, &questions).await {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!("laya session-match decide failed: {e}");
+            return None;
+        }
+    };
     let mut best: Option<(Uuid, f64)> = None;
     for (key, answer) in answers {
         if !answer.accepted(config.auto_prob) || !answer.yes() {
@@ -368,7 +374,13 @@ pub async fn profile_pick(
             choices,
         ),
     );
-    let answers = decide(config, message, &questions).await.ok()?;
+    let answers = match decide(config, message, &questions).await {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!("laya project-pick decide failed: {e}");
+            return None;
+        }
+    };
     let answer = answers.get("project")?;
     if !answer.accepted(config.auto_prob) {
         return None;

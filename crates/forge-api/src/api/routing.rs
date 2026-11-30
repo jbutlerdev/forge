@@ -332,6 +332,10 @@ pub async fn route_message(
     // session set (a new/deleted session changes the right answer;
     // a stale hit must not keep routing to a dead session).
     if crate::laya::enabled(&state.laya_config) {
+        tracing::info!(
+            "router: laya fast lane active (url={})",
+            state.laya_config.url.trim_end_matches('/')
+        );
         let fingerprint = session_set_fingerprint(&state.db).await;
         let cache_key = crate::laya::cache_key(
             &format!("{}\u{1}{}", user.user_id, payload.content),
@@ -454,6 +458,7 @@ pub async fn route_message(
             .enumerate()
             .map(|(i, p)| (format!("p{i}"), p.name.clone(), p.description.clone()))
             .collect();
+        tracing::info!("router: laya project-pick over {} profiles", pickable.len());
         if let Some((key, prob)) =
             crate::laya::profile_pick(&state.laya_config, &payload.content, &pickable).await
         {
