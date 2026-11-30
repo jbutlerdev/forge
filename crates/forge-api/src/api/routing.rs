@@ -298,6 +298,17 @@ pub async fn route_message(
         }
     };
 
+    // Tenant scope: every lane below (semantic recall, LLM classifier,
+    // laya pick, dispatch) must only see profiles the caller can access.
+    // Previously only the laya fast lane applied `accessible_profiles`,
+    // which leaked cross-user profiles through the classifier lane and
+    // made the fast lane's own filter fail silently as a fallthrough
+    // (labapp CT 151, 2026-11-30).
+    let profiles: Vec<Profile> = profiles
+        .into_iter()
+        .filter(|p| can_access(&user, p.user_id))
+        .collect();
+
     if profiles.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
