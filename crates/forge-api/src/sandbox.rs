@@ -61,6 +61,23 @@ use uuid::Uuid;
 use crate::db::Profile;
 use std::path::Path;
 
+/// Escape hatch for deployments where nested `systemd-nspawn` cannot
+/// run — e.g. forge itself lives inside an *unprivileged* LXC, whose
+/// seccomp/cgroup policy refuses the nested `proc` mount, so every
+/// sandboxed bash dies with "Failed to mount proc … Operation not
+/// permitted" before the command starts. With `FORGE_DISABLE_SANDBOX`
+/// set, the API skips container acquisition at both bash gates
+/// (streaming + tool-execute) and bash runs HOST-side in the
+/// session's working dir — the legacy pre-sandbox behavior. The CT
+/// boundary becomes the security boundary: acceptable for the lab's
+/// single-tenant nodes, NEVER for a multi-tenant host.
+pub fn sandbox_disabled() -> bool {
+    matches!(
+        std::env::var("FORGE_DISABLE_SANDBOX").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    )
+}
+
 /// Base directory for container root filesystems
 const SANDBOX_BASE_DIR: &str = "/forge/sandbox";
 /// Shared base rootfs. Debootstrapped on first session creation,

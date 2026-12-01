@@ -952,12 +952,16 @@ async fn execute_tool(State(state): State<AppState>, Json(payload): Json<ToolInp
     // bootstrap), bash falls back to running on the host in
     // `working_dir` — the legacy behavior.
     let sandbox_key = crate::api::sandbox_key_for_session(&state.db, session_id).await;
-    let sandbox = state
-        .sandbox_manager
-        .get_container(sandbox_key)
-        .await
-        .ok()
-        .map(|_| state.sandbox_manager.clone());
+    let sandbox = if crate::sandbox::sandbox_disabled() {
+        None
+    } else {
+        state
+            .sandbox_manager
+            .get_container(sandbox_key)
+            .await
+            .ok()
+            .map(|_| state.sandbox_manager.clone())
+    };
 
     let executor = ToolExecutor::new(
         session_id,

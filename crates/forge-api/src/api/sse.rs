@@ -376,7 +376,7 @@ pub async fn execute_bash_streaming(
         // tool_executor.rs, which fails loudly. Host-side execution
         // only happens when the caller passed `sandbox = None`
         // (legacy / pre-sandbox sessions).
-        let container = match sandbox.as_ref() {
+        let container = match sandbox.as_ref().filter(|_| !crate::sandbox::sandbox_disabled()) {
             Some(mgr) => Some(mgr.get_container(sandbox_key).await),
             None => None,
         };
