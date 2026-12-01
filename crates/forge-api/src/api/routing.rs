@@ -303,7 +303,7 @@ pub async fn route_message(
     // Previously only the laya fast lane applied `accessible_profiles`,
     // which leaked cross-user profiles through the classifier lane and
     // made the fast lane's own filter fail silently as a fallthrough
-    // (labapp CT 151, 2026-11-30).
+    // (pve-alc CT 151 (forge), 2026-11-30).
     let profiles: Vec<Profile> = profiles
         .into_iter()
         .filter(|p| can_access(&user, p.user_id))

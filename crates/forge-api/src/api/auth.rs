@@ -333,7 +333,7 @@ pub(crate) async fn extract_auth_user(
     // exist in long-lived DBs): without it, one request could authenticate
     // as user A and the next as user B — which silently emptied the
     // router's accessible-profile set and disabled the laya fast lane
-    // (observed live on labapp CT 151, 2026-11-30).
+    // (observed live on pve-alc CT 151 (forge), 2026-11-30).
     let api_key_record: ApiKey = sqlx::query_as(
         r#"
         SELECT * FROM api_keys 
