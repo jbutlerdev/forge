@@ -1127,6 +1127,278 @@ pub(crate) fn truncate_report(s: &str, max_chars: usize) -> String {
     truncate_chars(s, max_chars)
 }
 
+// ============================================
+// Quick chat — ask-class one-shot answer via the router
+// ============================================
+
+/// Body of `POST /router/ask`.
+#[derive(Debug, Deserialize)]
+pub struct AskRequest {
+    pub content: String,
+}
+
+/// Response of `POST /router/ask`.
+#[derive(Debug, Serialize)]
+pub struct AskResponse {
+    pub answer: String,
+    /// The project whose profile contextualized the answer.
+    pub profile_name: String,
+    /// Classification lane: laya_profile | llm | ask_default.
+    pub lane: &'static str,
+    /// `routing_decisions` row id for the 👍/👎 confirm loop.
+    pub decision_id: Option<Uuid>,
+}
+
+/// Base system prompt for the quick-chat completion. Deliberately
+/// forbids tools/code-execution behavior: quick chat is a single
+/// cheap completion, not an agent turn.
+const QUICK_CHAT_SYSTEM: &str = "You are Forge Quick Chat, a lab assistant answering \
+one short question. Answer from the project context given, concisely (at most five \
+sentences), in plain prose — no tools, no code execution, no file access. If the \
+context is not enough to answer reliably, say so in one sentence instead of guessing.";
+
+fn quick_chat_system(profile_name: &str, description: Option<&str>) -> String {
+    match description.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => format!("{QUICK_CHAT_SYSTEM}\nProject context: {profile_name} — {d}"),
+        None => format!("{QUICK_CHAT_SYSTEM}\nProject context: {profile_name}"),
+    }
+}
+
+/// Resolve the provider config for an arbitrary profile, mirroring
+/// `route_message`'s router-profile resolution: the profile's own
+/// `base_url` wins (OpenAI format assumed); otherwise pi's
+/// `models.json` entry for its provider.
+fn profile_provider_config(state: &AppState, profile: &Profile) -> Option<ProviderConfig> {
+    match profile.base_url.as_deref().filter(|s| !s.is_empty()) {
+        Some(url) => Some(ProviderConfig {
+            base_url: url.to_string(),
+            api_key: profile.api_key.clone().unwrap_or_default(),
+            api_format: "openai-completions".to_string(),
+        }),
+        None => read_provider_config(&state.models_path, &profile.provider),
+    }
+}
+
+/// `POST /router/ask` — quick chat: classify the question to a
+/// project (same fast lanes as `/router/message`: laya pick → LLM
+/// classifier), then answer with ONE tool-less completion on that
+/// profile's model, framed by the profile's description. No session
+/// is created and nothing is dispatched — this is the `ask`-class
+/// path: instant, cheap, disposable. The classification still lands
+/// a `routing_decisions` row (session_id NULL) so the 👍/👎 feedback
+/// feeds the same laya fit corpus as the voice router.
+pub async fn route_ask(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AskRequest>,
+) -> Response {
+    let user: AuthenticatedUser = match extract_auth_user(&state.db, &headers).await {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::warn!("router/ask: auth failed: {e}");
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({"error": "Unauthorized"})),
+            )
+                .into_response();
+        }
+    };
+    state.metrics.inc_requests("POST /router/ask");
+
+    if payload.content.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "content is required"})),
+        )
+            .into_response();
+    }
+
+    // Router profile: supplies the classifier model/provider.
+    let router_profile = match sqlx::query_as::<_, Profile>(
+        "SELECT * FROM profiles WHERE name = $1 LIMIT 1",
+    )
+    .bind(ROUTER_PROFILE_NAME)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "error": format!("Router profile '{ROUTER_PROFILE_NAME}' not found.")
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!("router/ask: router profile lookup failed: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "Database error"})),
+            )
+                .into_response();
+        }
+    };
+    let router_config = match router_profile
+        .base_url
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => ProviderConfig {
+            base_url: url.to_string(),
+            api_key: router_profile.api_key.clone().unwrap_or_default(),
+            api_format: "openai-completions".to_string(),
+        },
+        None => match read_provider_config(&state.models_path, &router_profile.provider) {
+            Some(cfg) => cfg,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "No base URL for router provider '{}'.",
+                            router_profile.provider
+                        )
+                    })),
+                )
+                    .into_response()
+            }
+        },
+    };
+
+    // Caller-accessible project profiles (the classifier's option set).
+    let profiles: Vec<Profile> =
+        match sqlx::query_as::<_, Profile>("SELECT * FROM profiles WHERE name != $1 ORDER BY name")
+            .bind(ROUTER_PROFILE_NAME)
+            .fetch_all(&state.db)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!("router/ask: profile fetch failed: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": "Database error"})),
+                )
+                    .into_response();
+            }
+        };
+    let candidates = accessible_profiles(&user, &profiles);
+    if candidates.is_empty() {
+        return no_accessible_profile_err();
+    }
+
+    // Lane 1 — laya project pick (33 ms; abstains until calibrated).
+    let pickable: Vec<(String, String, Option<String>)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (format!("p{i}"), p.name.clone(), p.description.clone()))
+        .collect();
+    let mut chosen: Option<(&Profile, &'static str, Option<f64>, String)> = None;
+    if let Some((key, prob)) =
+        crate::laya::profile_pick(&state.laya_config, &payload.content, &pickable).await
+    {
+        if let Some(idx) = key.strip_prefix('p').and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(p) = candidates.get(idx) {
+                chosen = Some((
+                    p,
+                    "laya_profile",
+                    Some(prob),
+                    format!("laya project pick: {} (p={prob:.3})", p.name),
+                ));
+            }
+        }
+    }
+
+    // Lane 2 — LLM classifier, profile-only prompt (no sessions: an
+    // ask never attaches to a conversation).
+    if chosen.is_none() {
+        let list = candidates
+            .iter()
+            .map(|p| {
+                format!(
+                    "- {} [{}] — {}",
+                    p.name,
+                    p.id,
+                    p.description.as_deref().unwrap_or("no description")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let system = "You route one question to the project it belongs to. Reply with ONLY a JSON object — no prose, no code fences: {\"target_type\":\"profile\",\"target_id\":\"<profile uuid>\",\"reason\":\"<few words>\"}. Pick the closest fit; if nothing fits, pick the most general project.";
+        let user_prompt = format!("Projects:\n{list}\n\nQuestion: {}", payload.content);
+        match make_llm_call(&router_config, &router_profile.model, system, &user_prompt).await {
+            Ok(text) => {
+                if let Some(d) = parse_routing_decision(&text) {
+                    if d.target_type == "profile" {
+                        if let Some(p) = candidates.iter().copied().find(|p| p.id == d.target_id) {
+                            chosen = Some((
+                                p,
+                                "llm",
+                                None,
+                                format!("llm project pick: {} — {}", p.name, d.reason),
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("router/ask: classifier failed: {e}"),
+        }
+    }
+
+    // Fallback: answer with the router model itself, unscoped.
+    let (profile, lane, confidence, reason) = match chosen {
+        Some(t) => t,
+        None => (
+            &router_profile,
+            "ask_default",
+            None,
+            "no project matched; answered unscoped on the router model".to_string(),
+        ),
+    };
+
+    // Record the decision (session_id NULL) — the 👍/👎 on the answer
+    // confirms it into the laya fit corpus.
+    let decision_id = record_decision(
+        &state,
+        &user,
+        &payload.content,
+        DecisionDraft {
+            lane,
+            session_id: None,
+            profile_id: Some(profile.id),
+            confidence,
+            reason: &reason,
+        },
+    )
+    .await;
+
+    // One tool-less completion on the picked profile's model.
+    let config = profile_provider_config(&state, profile).unwrap_or_else(|| router_config.clone());
+    let system = quick_chat_system(&profile.name, profile.description.as_deref());
+    match make_llm_call(&config, &profile.model, &system, &payload.content).await {
+        Ok(answer) => {
+            tracing::info!("router/ask: lane={lane} profile={} answered", profile.name);
+            Json(AskResponse {
+                answer: truncate_chars(answer.trim(), 4000),
+                profile_name: profile.name.clone(),
+                lane,
+                decision_id,
+            })
+            .into_response()
+        }
+        Err(e) => {
+            tracing::warn!("router/ask: completion failed: {e}");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": format!("quick chat failed: {e}") })),
+            )
+                .into_response()
+        }
+    }
+}
+
 /// Try semantic routing: embedding recall (top-K) then rerank each
 /// (message, summary) pair.
 ///

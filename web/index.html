@@ -37,6 +37,10 @@
             <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 12h16M4 6h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
             <span>Universal</span>
           </button>
+          <button id="quickchat-btn" class="btn btn-ghost btn-sm" title="Quick chat — ask a question, answered instantly by the routed project (no session)" aria-label="Quick chat">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linejoin="round"/></svg>
+            <span>Quick chat</span>
+          </button>
           <button id="new-chat-btn" class="btn btn-primary btn-sm" title="New chat" aria-label="New chat">
             <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
             <span>New</span>
@@ -277,6 +281,33 @@
         <div class="dialog-actions">
           <button type="button" class="btn btn-ghost" data-close>Cancel</button>
           <button type="submit" class="btn btn-primary" id="universal-submit">Route</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Quick chat dialog — ask-class one-shot answer via the router
+         (lays a routing decision + 👍/👎 label, creates no session) -->
+    <dialog id="quickchat-dialog" class="dialog">
+      <form id="quickchat-form">
+        <h3>Quick chat</h3>
+        <p class="login-sub">Ask a simple question. The router picks the project and answers instantly with one tool-less reply — no conversation is created. Wrong project? Thumbs it down — that trains the router.</p>
+        <label class="field">
+          <span>Question</span>
+          <textarea id="quickchat-input" rows="2" required placeholder="e.g. What port does the layad service listen on?"></textarea>
+        </label>
+        <div id="quickchat-status" class="login-error" hidden></div>
+        <div id="quickchat-out" hidden>
+          <div id="quickchat-answer" class="quickchat-answer"></div>
+          <div class="quickchat-meta">
+            <span id="quickchat-via"></span>
+            <button type="button" id="quickchat-good" class="btn btn-ghost btn-sm" title="Right project — trains the router">👍</button>
+            <button type="button" id="quickchat-bad" class="btn btn-ghost btn-sm" title="Wrong project — trains the router">👎</button>
+            <span id="quickchat-thanks" hidden>feedback recorded</span>
+          </div>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-ghost" data-close>Close</button>
+          <button type="submit" class="btn btn-primary" id="quickchat-submit">Ask</button>
         </div>
       </form>
     </dialog>

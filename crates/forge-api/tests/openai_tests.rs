@@ -1048,3 +1048,187 @@ async fn test_router_laya_down_degrades_to_llm_lane() {
         .unwrap();
     assert_eq!(resp.status(), 502, "laya down must not break routing");
 }
+
+// ============================================
+// POST /router/ask (quick chat — ask-class, no session)
+// ============================================
+
+/// Spawn an in-process fake OpenAI-compatible provider answering
+/// every `POST {base}/chat/completions` with `content` as the message
+/// content. Returns its `/v1` base URL.
+fn spawn_fake_provider(content: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake provider");
+    let addr = listener.local_addr().expect("fake provider addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 65536];
+            let _ = stream.read(&mut buf);
+            let body = format!(
+                "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":{}}}}}]}}",
+                serde_json::to_string(content).unwrap()
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+/// Seed profiles for `/router/ask`: the classifier profile (dead
+/// base_url unless supplied) + one "lab" project profile whose
+/// base_url points at the fake answer provider.
+async fn seed_ask_profiles(app: &test_helpers::TestApp, api_key: &str, router_base: &str, lab_base: &str) {
+    for (name, base) in [("message-router", router_base), ("lab", lab_base)] {
+        let resp = app
+            .post("/profiles")
+            .header("X-API-Key", api_key)
+            .json(&json!({
+                "name": name,
+                "provider": "proxy",
+                "model": "test-model",
+                "working_dir": format!("/tmp/ask-test-{name}"),
+                "base_url": base,
+                "api_key": "test",
+                "description": if name == "lab" { Some("Proxmox gitops lab: CTs, PBS, layad") } else { None::<&str> },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status() < 300, "seed {name}: {}", resp.status());
+    }
+}
+
+#[tokio::test]
+async fn test_ask_requires_auth() {
+    let (app, _db) = create_test_app().await;
+    let resp = app
+        .post("/router/ask")
+        .json(&json!({"content": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+}
+
+#[tokio::test]
+async fn test_ask_empty_content_400() {
+    let (app, _db) = create_test_app().await;
+    let api_key = register_and_login(&app).await;
+    let resp = app
+        .post("/router/ask")
+        .header("X-API-Key", &api_key)
+        .json(&json!({"content": "   "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
+async fn test_ask_laya_pick_answers_inline_and_labels_decision() {
+    // laya commits "lab" (p0); the answer completion is served by the
+    // fake provider wired as lab's base_url. No session may exist
+    // afterwards, and the routing_decisions row (session NULL) must
+    // be confirmable — that's the 👍/👎 fit-corpus loop.
+    let laya_url = spawn_fake_laya(
+        r#"{"model":"laya-test","answers":{"project":{"type":"choice","choice":"p0","confidence":0.97}},"usage":{}}"#,
+    );
+    let provider = spawn_fake_provider("layad listens on 8321.");
+    let (app, _db) = test_helpers::TestApp::with_laya_config(laya_config(laya_url)).await;
+    let api_key = register_and_login(&app).await;
+    seed_ask_profiles(&app, &api_key, "http://localhost:1/v1", &provider).await;
+
+    let resp = app
+        .post("/router/ask")
+        .header("X-API-Key", &api_key)
+        .json(&json!({"content": "what port does layad listen on?"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "ask must answer inline");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["answer"], "layad listens on 8321.");
+    assert_eq!(body["profile_name"], "lab");
+    assert_eq!(body["lane"], "laya_profile");
+    let decision_id = body["decision_id"].as_str().expect("decision_id present");
+
+    // 👎 — the decision is judgeable (session-less ask decision).
+    let c = app
+        .post(&format!("/router/decision/{decision_id}/confirm"))
+        .header("X-API-Key", &api_key)
+        .json(&json!({"correct": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c.status(), 200, "ask decision must be confirmable");
+}
+
+#[tokio::test]
+async fn test_ask_falls_back_to_router_model_unscoped() {
+    // No laya (abstain by absence); the classifier shares the router
+    // profile's provider, whose canned non-JSON answer cannot parse
+    // as a routing decision → ask_default, answered unscoped.
+    let provider = spawn_fake_provider("42");
+    let (app, _db) = create_test_app().await;
+    let api_key = register_and_login(&app).await;
+    seed_ask_profiles(&app, &api_key, &provider, "http://localhost:1/v1").await;
+
+    let resp = app
+        .post("/router/ask")
+        .header("X-API-Key", &api_key)
+        .json(&json!({"content": "random trivia question"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["answer"], "42");
+    assert_eq!(body["lane"], "ask_default");
+    assert_eq!(body["profile_name"], "message-router");
+}
+
+#[tokio::test]
+async fn test_ask_no_project_profiles_404() {
+    let (app, _db) = create_test_app().await;
+    let api_key = register_and_login(&app).await;
+    seed_ask_profiles(&app, &api_key, "http://localhost:1/v1", "http://localhost:1/v1").await;
+    // delete the only project profile ("lab")
+    let profiles: serde_json::Value = app
+        .get("/profiles")
+        .header("X-API-Key", &api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = profiles
+        .as_array()
+        .or_else(|| profiles.get("profiles").and_then(|v| v.as_array()))
+        .expect("profiles list shape");
+    let lab = arr.iter().find(|p| p["name"] == "lab").expect("lab seeded");
+    let id = lab["id"].as_str().unwrap().to_string();
+    let d = app
+        .delete(&format!("/profiles/{id}"))
+        .header("X-API-Key", &api_key)
+        .send()
+        .await
+        .unwrap();
+    assert!((200..300).contains(&d.status()), "delete lab: {}", d.status());
+
+    let resp = app
+        .post("/router/ask")
+        .header("X-API-Key", &api_key)
+        .json(&json!({"content": "anything"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "no accessible project profile → 404");
+}

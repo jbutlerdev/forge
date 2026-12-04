@@ -1611,6 +1611,7 @@ pub fn create_router() -> Router<AppState> {
         // message via a routing LLM call and forwards it to the
         // right session (existing or new). See `api/routing.rs`.
         .route("/router/message", post(routing::route_message))
+        .route("/router/ask", post(routing::route_ask))
         .route(
             "/router/decision/:id/confirm",
             post(routing::confirm_decision),

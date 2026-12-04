@@ -1055,6 +1055,77 @@ async function doUniversalRoute() {
 }
 
 // ============================================================
+// 5e. Quick chat — ask-class one-shot via POST /router/ask
+//     (router picks the project, one tool-less completion answers;
+//     no session is created; 👍/👎 confirms the routing decision)
+// ============================================================
+
+/// Decision id of the last rendered answer, for the feedback row.
+let quickChatDecisionId = null;
+
+function openQuickChatDialog() {
+  $("#quickchat-input").value = "";
+  $("#quickchat-status").hidden = true;
+  $("#quickchat-out").hidden = true;
+  $("#quickchat-answer").textContent = "";
+  $("#quickchat-via").textContent = "";
+  $("#quickchat-thanks").hidden = true;
+  $("#quickchat-good").hidden = false;
+  $("#quickchat-bad").hidden = false;
+  quickChatDecisionId = null;
+  $("#quickchat-submit").disabled = false;
+  $("#quickchat-submit").textContent = "Ask";
+  $("#quickchat-dialog").showModal();
+  $("#quickchat-input").focus();
+}
+
+async function doQuickAsk() {
+  const content = $("#quickchat-input").value.trim();
+  if (!content) return;
+  const status = $("#quickchat-status");
+  const btn = $("#quickchat-submit");
+  status.hidden = true;
+  btn.disabled = true;
+  btn.textContent = "Asking\u2026";
+  try {
+    const r = await api("/router/ask", { method: "POST", body: { content } });
+    $("#quickchat-answer").textContent = r.answer || "(empty answer)";
+    $("#quickchat-via").textContent =
+      `via ${r.profile_name} \u00b7 ${r.lane}${r.decision_id ? "" : " \u00b7 unlabeled"}`;
+    $("#quickchat-out").hidden = false;
+    $("#quickchat-thanks").hidden = true;
+    $("#quickchat-good").hidden = !r.decision_id;
+    $("#quickchat-bad").hidden = !r.decision_id;
+    quickChatDecisionId = r.decision_id || null;
+  } catch (e) {
+    status.textContent = e.message || "Quick chat failed";
+    status.hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Ask";
+  }
+}
+
+/// 👍/👎 — judge the routing behind the last answer (same endpoint
+/// the voice label-harvest uses; feeds the laya fit corpus).
+async function quickChatFeedback(correct) {
+  if (!quickChatDecisionId) return;
+  const id = quickChatDecisionId;
+  quickChatDecisionId = null;
+  try {
+    await api(`/router/decision/${id}/confirm`, {
+      method: "POST",
+      body: { correct },
+    });
+    $("#quickchat-good").hidden = true;
+    $("#quickchat-bad").hidden = true;
+    $("#quickchat-thanks").hidden = false;
+  } catch (e) {
+    toast(`feedback failed: ${e.message || e}`);
+  }
+}
+
+// ============================================================
 // 6b. Model switcher (Option A: override provider+model+creds,
 //     keep the session's workspace / git repo / tools).
 //
@@ -1519,6 +1590,16 @@ function wireEvents() {
 
   // Universal router.
   $("#universal-btn").addEventListener("click", openUniversalDialog);
+  $("#quickchat-btn").addEventListener("click", openQuickChatDialog);
+  $("#quickchat-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    doQuickAsk();
+  });
+  $("#quickchat-good").addEventListener("click", () => quickChatFeedback(true));
+  $("#quickchat-bad").addEventListener("click", () => quickChatFeedback(false));
+  $("#quickchat-dialog").querySelector("[data-close]").addEventListener("click", () => {
+    $("#quickchat-dialog").close();
+  });
   $("#universal-form").addEventListener("submit", (e) => {
     e.preventDefault();
     doUniversalRoute();
